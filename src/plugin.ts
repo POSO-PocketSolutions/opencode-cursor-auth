@@ -168,6 +168,41 @@ function buildToolCallingPrompt(conversation: string, tools: ToolDef[], workspac
   ].join("\n");
 }
 
+function buildCursorSpawnEnv(source: Record<string, string | undefined>): Record<string, string> {
+  const whitelist = [
+    "PATH",
+    "HOME",
+    "SHELL",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "DISPLAY",
+  ];
+
+  const output: Record<string, string> = {};
+  for (const key of whitelist) {
+    const value = source[key];
+    if (typeof value !== "string" || value.length === 0) continue;
+    if (value.length > 4096) continue;
+    output[key] = value;
+  }
+
+  if (!output.PATH) {
+    output.PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+  }
+
+  if (!output.HOME && typeof source.HOME === "string" && source.HOME.length > 0) {
+    output.HOME = source.HOME;
+  }
+
+  return output;
+}
+
 function createChatCompletionResponse(model: string, content: string) {
   return {
     id: `cursor-agent-${Date.now()}`,
@@ -247,30 +282,53 @@ async function ensureCursorProxyServer(workspaceDirectory: string): Promise<stri
         return openAIError(500, "This provider requires Bun runtime.");
       }
 
-      const cmd = [
+      const baseCmd = [
         "cursor-agent",
         "--print",
+        "--trust",
         "--output-format",
         "text",
         "--workspace",
         workspaceDirectory,
         "--model",
         selectedModel,
-        effectivePrompt,
       ];
+      const spawnEnv = buildCursorSpawnEnv(bunAny.Bun.env as Record<string, string | undefined>);
+      const spawnWithStdin = () => {
+        const child = bunAny.Bun.spawn({
+          cmd: baseCmd,
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+          env: spawnEnv,
+        });
 
-      const child = bunAny.Bun.spawn({
-        cmd,
-        stdout: "pipe",
-        stderr: "pipe",
-        env: bunAny.Bun.env,
-      });
+        return {
+          child,
+          writeInput: async () => {
+            if (!child.stdin) {
+              return;
+            }
+
+            try {
+              await child.stdin.write(effectivePrompt);
+            } finally {
+              await child.stdin.end();
+            }
+          },
+        };
+      };
+
+      let child: any;
+      let writeInput: () => Promise<void>;
+      ({ child, writeInput } = spawnWithStdin());
 
       if (!stream) {
         const [stdoutText, stderrText] = await Promise.all([
+          writeInput(),
           new Response(child.stdout).text(),
           new Response(child.stderr).text(),
-        ]);
+        ]).then(([, stdout, stderr]) => [stdout, stderr]);
 
         const stdout = (stdoutText || "").trim();
         const stderr = (stderrText || "").trim();
@@ -357,9 +415,10 @@ async function ensureCursorProxyServer(workspaceDirectory: string): Promise<stri
               const interval = setInterval(heartbeat, 1000);
 
               const [stdoutText, stderrText] = await Promise.all([
+                writeInput(),
                 new Response(child.stdout).text(),
                 new Response(child.stderr).text(),
-              ]).finally(() => {
+              ]).then(([, stdout, stderr]) => [stdout, stderr]).finally(() => {
                 clearInterval(interval);
               });
 
@@ -417,6 +476,7 @@ async function ensureCursorProxyServer(workspaceDirectory: string): Promise<stri
             }
 
             // No tools: stream stdout as text deltas.
+            await writeInput();
             const decoder = new TextDecoder();
             const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
 

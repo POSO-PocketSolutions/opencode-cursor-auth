@@ -127,6 +127,38 @@ function buildToolCallingPrompt(conversation, tools, workspaceDirectory) {
         conversation,
     ].join("\n");
 }
+function buildCursorSpawnEnv(source) {
+    const whitelist = [
+        "PATH",
+        "HOME",
+        "SHELL",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "TMPDIR",
+        "XDG_RUNTIME_DIR",
+        "DISPLAY",
+    ];
+    const output = {};
+    for (const key of whitelist) {
+        const value = source[key];
+        if (typeof value !== "string" || value.length === 0)
+            continue;
+        if (value.length > 4096)
+            continue;
+        output[key] = value;
+    }
+    if (!output.PATH) {
+        output.PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    }
+    if (!output.HOME && typeof source.HOME === "string" && source.HOME.length > 0) {
+        output.HOME = source.HOME;
+    }
+    return output;
+}
 function createChatCompletionResponse(model, content) {
     return {
         id: `cursor-agent-${Date.now()}`,
@@ -193,28 +225,50 @@ async function ensureCursorProxyServer(workspaceDirectory) {
             if (!bunAny.Bun?.spawn) {
                 return openAIError(500, "This provider requires Bun runtime.");
             }
-            const cmd = [
+            const baseCmd = [
                 "cursor-agent",
                 "--print",
+                "--trust",
                 "--output-format",
                 "text",
                 "--workspace",
                 workspaceDirectory,
                 "--model",
                 selectedModel,
-                effectivePrompt,
             ];
-            const child = bunAny.Bun.spawn({
-                cmd,
-                stdout: "pipe",
-                stderr: "pipe",
-                env: bunAny.Bun.env,
-            });
+            const spawnEnv = buildCursorSpawnEnv(bunAny.Bun.env);
+            const spawnWithStdin = () => {
+                const child = bunAny.Bun.spawn({
+                    cmd: baseCmd,
+                    stdin: "pipe",
+                    stdout: "pipe",
+                    stderr: "pipe",
+                    env: spawnEnv,
+                });
+                return {
+                    child,
+                    writeInput: async () => {
+                        if (!child.stdin) {
+                            return;
+                        }
+                        try {
+                            await child.stdin.write(effectivePrompt);
+                        }
+                        finally {
+                            await child.stdin.end();
+                        }
+                    },
+                };
+            };
+            let child;
+            let writeInput;
+            ({ child, writeInput } = spawnWithStdin());
             if (!stream) {
                 const [stdoutText, stderrText] = await Promise.all([
+                    writeInput(),
                     new Response(child.stdout).text(),
                     new Response(child.stderr).text(),
-                ]);
+                ]).then(([, stdout, stderr]) => [stdout, stderr]);
                 const stdout = (stdoutText || "").trim();
                 const stderr = (stderrText || "").trim();
                 // If tools were requested and we can parse a plan, treat it as success even if exitCode != 0.
@@ -293,9 +347,10 @@ async function ensureCursorProxyServer(workspaceDirectory) {
                             heartbeat();
                             const interval = setInterval(heartbeat, 1000);
                             const [stdoutText, stderrText] = await Promise.all([
+                                writeInput(),
                                 new Response(child.stdout).text(),
                                 new Response(child.stderr).text(),
-                            ]).finally(() => {
+                            ]).then(([, stdout, stderr]) => [stdout, stderr]).finally(() => {
                                 clearInterval(interval);
                             });
                             const stdout = (stdoutText || "").trim();
@@ -346,6 +401,7 @@ async function ensureCursorProxyServer(workspaceDirectory) {
                             return;
                         }
                         // No tools: stream stdout as text deltas.
+                        await writeInput();
                         const decoder = new TextDecoder();
                         const reader = child.stdout.getReader();
                         while (true) {
